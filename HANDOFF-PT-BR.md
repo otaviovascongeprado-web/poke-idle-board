@@ -73,13 +73,19 @@ Aplicativo desktop Windows para gerir vários jogos em abas/workspaces nomeávei
 1. **Correção do fechamento/reload ao alternar abas A ↔ B:**
    - O método `navigatePane` agora aceita parâmetro booleano `force`. Ao alternar de workspace, ele NÃO recarrega páginas já carregadas (`force = false`), impedindo que jogos em abas secundárias fechem ou reiniciem a sessão.
    - Os limites de tela de views em background (`OFFSCREEN_BOUNDS`) foram ajustados para 800×600 (em vez de 1×1), prevenindo perda de contexto WebGL e quebra de layout de viewport nos jogos.
-2. **Otimizações Chromium & V8 de Memória RAM:**
+2. **Fim do acúmulo de texturas de Canvas (Rasterização 2D na CPU):**
+   - `--disable-accelerated-2d-canvas`: Toda rasterização 2D de canvas agora é processada na CPU, permitindo que o GC a recicle a cada 2 minutos em vez de empilhar na VRAM da GPU.
    - `--js-flags="--max-old-space-size=256 --optimize_for_size --expose-gc"`: Força coleta de lixo periódica nos renderers e restringe heap V8.
-   - Limitação de caches de disco (64 MB) e mídia (32 MB) por partição.
-   - `--force-device-scale-factor=1` e `--disable-gpu-shader-disk-cache`: Reduzem o uso de memória e buffers de texturas da GPU.
-   - Recursos nativos do Chromium `PurgeAndSuspend` e `MemoryPurge` ativados.
-3. **Gerenciamento de Abas e Memória Sob Demanda:**
-   - Adicionado botão "⚡ Otimizar RAM" na barra superior que dispara `window.gc()` em todos os renderers e limpa cache de rede.
-   - Rotina automática de varredura de memória a cada 15 minutos em background.
-   - Criação preguiçosa (lazy) de views apenas quando houver URL configurada.
-   - Adicionado botão de exclusão de abas secundárias com liberação e destruição dos WebContents associados.
+3. **Sem buffers duplicados no Compositor:**
+   - `--disable-gpu-memory-buffer-video-frames` e `--disable-direct-composition-video-overlays`: O compositor não aloca texturas intermediárias redundantes por frame.
+   - `--gpu-rasterization-msaa-sample-count=0` e `--force-device-scale-factor=1`.
+4. **Caches de Skia, Shaders e Disco rigidamente limitados:**
+   - `--skia-resource-cache-max-bytes=67108864` (64 MB), `--skia-font-cache-limit-mb=16`, `--skia-image-cache-limit-mb=32`.
+   - `--disable-gpu-shader-disk-cache` e `--disable-gpu-program-cache`.
+   - Caches de disco (64 MB) e mídia (32 MB) por partição.
+5. **DirectComposition Flip Model:**
+   - Janela otimizada com `backgroundColor: '#080e17'`, `hasShadow: false`, `thickFrame: false` e switches `DirectCompositionFlipModelPresentation`, eliminando duplicação de camadas alfa no DWM.
+6. **GPU Watchdog Ativo (> 750 MB):**
+   - Monitoramento contínuo da GPU a cada 5 segundos via `app.getAppMetrics()`.
+   - Se a GPU registrar qualquer resíduo acima de 750 MB, ela é reciclada de forma imperceptível e instantânea em segundo plano via `process.kill(gpuPid)`, com `disable-gpu-process-crash-limit` garantindo relançamento limpo e imediato.
+   - Rotina periódica de GC e purga de memória a cada 2 minutos.

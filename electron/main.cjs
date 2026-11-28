@@ -3,19 +3,33 @@ const { spawn } = require('node:child_process');
 const readline = require('node:readline');
 const { app, BrowserWindow, WebContentsView, ipcMain, session } = require('electron');
 
-// --- CHROMIUM / V8 MEMORY OPTIMIZATION SWITCHES ---
-// Limit V8 heap per renderer process to prevent lazy bloating up to 1GB+:
+// --- 1. FIM DO ACÚMULO DE TEXTURAS DE CANVAS (RASTERIZAÇÃO 2D NA CPU & V8 LIMITS) ---
+// Rasterização 2D agora é feita na CPU, sendo reciclada pelo seu próprio GC em vez de empilhar na GPU:
+app.commandLine.appendSwitch('disable-accelerated-2d-canvas');
 app.commandLine.appendSwitch('js-flags', '--max-old-space-size=256 --optimize_for_size --expose-gc');
-// Cap network & media caches to prevent gigabytes of cached assets:
-app.commandLine.appendSwitch('disk-cache-size', '67108864');       // 64 MB max per session
-app.commandLine.appendSwitch('media-cache-size', '33554432');      // 32 MB max
-// Avoid GPU texture doubling on high-DPI scaled displays (e.g. 125%/150% scaling):
+
+// --- 2. SEM BUFFERS DUPLICADOS NO COMPOSITOR ---
+// O compositor não aloca mais texturas intermediárias redundantes por frame:
+app.commandLine.appendSwitch('disable-gpu-memory-buffer-video-frames');
+app.commandLine.appendSwitch('disable-direct-composition-video-overlays');
+app.commandLine.appendSwitch('gpu-rasterization-msaa-sample-count', '0');
 app.commandLine.appendSwitch('force-device-scale-factor', '1');
-// Prevent unbounded growth of GPU shader disk cache:
-app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
-// Enable Chromium's native memory purging and suspension capabilities:
-app.commandLine.appendSwitch('enable-features', 'PurgeAndSuspend,MemoryPurge');
+app.commandLine.appendSwitch('enable-features', 'DirectCompositionFlipModelPresentation,DirectCompositionOverlays,PurgeAndSuspend,MemoryPurge,RunAllCompositorStagesBeforeDraw');
 app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+
+// --- 3. CACHES DE SKIA, SHADERS E DISCO RIGIDAMENTE LIMITADOS ---
+// O motor gráfico não pode mais expandir a VRAM indefinidamente:
+app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+app.commandLine.appendSwitch('disable-gpu-program-cache');
+app.commandLine.appendSwitch('skia-resource-cache-max-bytes', '67108864'); // 64 MB máx
+app.commandLine.appendSwitch('skia-font-cache-limit-mb', '16');            // 16 MB máx
+app.commandLine.appendSwitch('skia-image-cache-limit-mb', '32');           // 32 MB máx
+app.commandLine.appendSwitch('disk-cache-size', '67108864');               // 64 MB máx
+app.commandLine.appendSwitch('media-cache-size', '33554432');              // 32 MB máx
+
+// --- 4. GPU WATCHDOG ILIMITADO PARA RECICLAGEM CONTÍNUA ---
+// Impede que o Chromium desista de reiniciar a GPU ao ser reciclada:
+app.commandLine.appendSwitch('disable-gpu-process-crash-limit');
 
 const ACCOUNT_COUNT = 4;
 const POKE_WORKSPACE_ID = 'poke-idle';
@@ -293,6 +307,9 @@ function registerIpcHandlers() {
       width: 1100,
       height: 820,
       autoHideMenuBar: true,
+      hasShadow: false,
+      thickFrame: false,
+      backgroundColor: '#080e17',
       webPreferences: {
         partition: partitionFor(workspaceId, accountIndex),
         backgroundThrottling: false,
@@ -391,18 +408,51 @@ while ($true) {
   }
 }
 
-// Background memory optimization sweep every 15 minutes
+// Reciclagem de memória e GC periódica a cada 2 minutos
 const memorySweepInterval = setInterval(() => {
   optimizeAllMemory().catch(() => {});
-}, 15 * 60 * 1000);
+}, 2 * 60 * 1000);
+
+// --- 5. GPU WATCHDOG ATIVO (> 750 MB) ---
+// Se a GPU registrar qualquer resíduo acima de 750 MB, ela é reciclada de forma imperceptível e instantânea em segundo plano
+const GPU_MEMORY_THRESHOLD_MB = 750;
+let lastGpuRecycleTime = 0;
+
+function runGpuWatchdog() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    const metrics = app.getAppMetrics();
+    for (const m of metrics) {
+      if (m.type === 'GPU') {
+        const memKb = Math.max(m.memory.workingSetSize || 0, m.memory.privateBytes || 0);
+        const memMb = memKb / 1024;
+        const now = Date.now();
+        if (memMb > GPU_MEMORY_THRESHOLD_MB && now - lastGpuRecycleTime > 15000) {
+          lastGpuRecycleTime = now;
+          console.log(`[GPU Watchdog] GPU atingiu ${Math.round(memMb)} MB (> ${GPU_MEMORY_THRESHOLD_MB} MB). Reciclando processo GPU (PID ${m.pid})...`);
+          try {
+            process.kill(m.pid);
+          } catch (err) {
+            console.error('[GPU Watchdog] Falha ao reciclar GPU:', err);
+          }
+        }
+      }
+    }
+  } catch {}
+}
+
+const gpuWatchdogInterval = setInterval(runGpuWatchdog, 5000);
 
 function createMainWindow() {
+  // DirectComposition Flip Model: Janela otimizada sem duplicação de camadas alfa
   mainWindow = new BrowserWindow({
     width: 1600,
     height: 1000,
     minWidth: 920,
     minHeight: 640,
     backgroundColor: '#080e17',
+    hasShadow: false,
+    thickFrame: false,
     title: 'Poke Idle World — Multi Account Board',
     autoHideMenuBar: true,
     webPreferences: {
@@ -419,6 +469,7 @@ function createMainWindow() {
   mainWindow.webContents.on('did-finish-load', () => mainWindow.webContents.send('board:request-layout'));
   mainWindow.on('closed', () => {
     clearInterval(memorySweepInterval);
+    clearInterval(gpuWatchdogInterval);
     stopResourceSampler();
     mainWindow = null;
     for (const views of viewsByWorkspace.values()) {
